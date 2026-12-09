@@ -1,7 +1,8 @@
 /*!
  * Indexr browser telemetry.
  *
- * Reports one trace per screen view: a `page` span with Web Vitals, child spans for slow
+ * Reports one trace per screen view: a `page` span with Web Vitals (LCP, INP, CLS, and FCP and TTFB
+ * for the first screen of a page load), child spans for slow
  * interactions and JavaScript errors, and a `traceparent` header on same-origin requests so the
  * back end's request spans join the same trace.
  *
@@ -14,6 +15,9 @@
  * Tell it which screen is showing (a route template, never a concrete path):
  *   window.indexrBrowser.setRoute('/orders/:id');
  * Inertia applications need no call: the page component name is used.
+ *
+ * Bundled instead of loaded by a script tag, it installs itself the same way: set the configuration in a
+ * module imported before this one.
  */
 (function (root, factory) {
   var api = factory();
@@ -55,10 +59,12 @@
     var now = function () { return Math.round(performance.timeOrigin + performance.now()); };
     var queue = [];
     var view = null;
+    var activation = 0;           // navigation activationStart: non-zero for a prerendered page
+    var responseStart = null;     // navigation responseStart, for TTFB
 
     function startView(route, startMs, initial) {
       view = { trace: hex(env, 16), span: hex(env, 8), route: route, start: startMs, initial: initial,
-               lcp: null, cls: 0, inp: 0, children: 0, sent: false };
+               lcp: null, fcp: null, cls: 0, inp: 0, children: 0, sent: false };
     }
 
     function endView() {
@@ -67,6 +73,10 @@
       var span = { type: 'page', trace_id: view.trace, span_id: view.span, route: view.route, start_ms: view.start,
                    duration_ms: Math.min(MAX_VIEW_MS, Math.max(0, now() - view.start)) };
       if (view.initial && view.lcp !== null) span.lcp_ms = Math.round(view.lcp);
+      // FCP and TTFB describe the page load, so only its first screen carries them. A prerendered page counts
+      // from its activation, as the Web Vitals definitions do.
+      if (view.initial && view.fcp !== null) span.fcp_ms = Math.max(0, Math.round(view.fcp - activation));
+      if (view.initial && responseStart !== null) span.ttfb_ms = Math.max(0, Math.round(responseStart - activation));
       if (view.inp > 0) span.inp_ms = Math.round(view.inp);
       span.cls = Math.round(view.cls * 1000) / 1000;
       queue.push(span);
@@ -127,6 +137,13 @@
     }
     if (env.PerformanceObserver) {
       observe('largest-contentful-paint', function (entry) { if (view && view.initial && !view.sent) view.lcp = entry.startTime; });
+      observe('paint', function (entry) {
+        if (entry.name === 'first-contentful-paint' && view && view.initial && !view.sent) view.fcp = entry.startTime;
+      });
+      observe('navigation', function (entry) {
+        if (typeof entry.responseStart === 'number' && entry.responseStart > 0) responseStart = entry.responseStart;
+        if (typeof entry.activationStart === 'number' && entry.activationStart > 0) activation = entry.activationStart;
+      });
       observe('layout-shift', function (entry) { if (view && !view.sent && !entry.hadRecentInput) view.cls += entry.value; });
       observe('event', function (entry) {
         if (!view || view.sent || !entry.interactionId) return;

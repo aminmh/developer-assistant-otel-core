@@ -126,7 +126,7 @@ final class BrowserTelemetry
             $span['parent_span_id'] = $parent;
         }
         if ($type === 'page') {
-            foreach (['lcp_ms', 'inp_ms'] as $key) {
+            foreach (['lcp_ms', 'inp_ms', 'fcp_ms', 'ttfb_ms'] as $key) {
                 if (is_int($raw[$key] ?? null) && $raw[$key] >= 0 && $raw[$key] <= 600_000) {
                     $span[$key] = $raw[$key];
                 }
@@ -156,7 +156,8 @@ final class BrowserTelemetry
         $spans = [];
         foreach ($batch['spans'] as $span) {
             $attributes = [self::attribute('browser.route', (string) $span['route'])];
-            foreach (['lcp_ms' => 'browser.vital.lcp_ms', 'inp_ms' => 'browser.vital.inp_ms', 'cls' => 'browser.vital.cls'] as $key => $name) {
+            foreach (['lcp_ms' => 'browser.vital.lcp_ms', 'inp_ms' => 'browser.vital.inp_ms', 'cls' => 'browser.vital.cls',
+                'fcp_ms' => 'browser.vital.fcp_ms', 'ttfb_ms' => 'browser.vital.ttfb_ms'] as $key => $name) {
                 if (isset($span[$key])) {
                     $attributes[] = self::attribute($name, $span[$key]);
                 }

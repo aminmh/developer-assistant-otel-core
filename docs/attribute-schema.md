@@ -45,6 +45,8 @@ The detector emits only this allow-list. It never copies the process environment
 | `browser.vital.lcp_ms` | integer | Largest Contentful Paint of the first screen of a page load, in milliseconds. |
 | `browser.vital.inp_ms` | integer | Longest interaction of the screen view, in milliseconds (an upper bound on INP). |
 | `browser.vital.cls` | double | Cumulative Layout Shift of the screen view. |
+| `browser.vital.fcp_ms` | integer | First Contentful Paint of the first screen of a page load, in milliseconds (from activation for a prerendered page). |
+| `browser.vital.ttfb_ms` | integer | Time to First Byte of the page load (navigation `responseStart`), on its first screen, in milliseconds. |
 | `browser.frontend.project_id` / `browser.frontend.revision_id` | string | The separately indexed front-end project and revision, when configured. |
 | `indexer.exception.type` | string | Exception class name on the active error span. |
 | `indexer.exception.normalized_message` | string | Bounded message with URLs, quoted values, email addresses, IP addresses, UUIDs, and numbers normalized. |
