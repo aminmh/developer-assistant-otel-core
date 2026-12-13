@@ -33,6 +33,7 @@ final class BrowserEndpoint
         private readonly ?string $frontendRevisionId = null,
         private readonly string $sessionCookie = 'PHPSESSID',
         private readonly ?string $projectRoot = null,
+        private readonly bool $devTrust = false,
     ) {
     }
 
@@ -44,10 +45,7 @@ final class BrowserEndpoint
      */
     public static function fromEnvironment(?array $environment = null): ?self
     {
-        $read = static function (string $name) use ($environment): ?string {
-            $value = $environment !== null ? ($environment[$name] ?? null) : ($_SERVER[$name] ?? $_ENV[$name] ?? getenv($name));
-            return is_string($value) && $value !== '' ? $value : null;
-        };
+        $read = self::reader($environment);
         if (!in_array(strtolower((string) $read('INDEXER_OTEL_BROWSER')), ['1', 'true', 'yes', 'on'], true)) {
             return null;
         }
@@ -63,8 +61,82 @@ final class BrowserEndpoint
             $read('INDEXER_OTEL_BROWSER_PROJECT_ID'),
             $read('INDEXER_OTEL_BROWSER_REVISION_ID'),
             $cookie,
-            $read('INDEXER_OTEL_PROJECT_ROOT')
+            $read('INDEXER_OTEL_PROJECT_ROOT'),
+            self::devTrust($read)
         );
+    }
+
+    /**
+     * @param array<string, string|false|null>|null $environment
+     * @return callable(string): ?string
+     */
+    private static function reader(?array $environment): callable
+    {
+        return static function (string $name) use ($environment): ?string {
+            $value = $environment !== null ? ($environment[$name] ?? null) : ($_SERVER[$name] ?? $_ENV[$name] ?? getenv($name));
+            return is_string($value) && $value !== '' ? $value : null;
+        };
+    }
+
+    /**
+     * Whether a request made by a page of this application, for adapters that name the screen view a request
+     * belongs to (`ServerRequestSpan::tagBrowserView`). It applies the relay's rule: the browser marks the request
+     * same-origin and it carries the session cookie (or, in local development only, `INDEXER_OTEL_BROWSER_DEV_TRUST`).
+     * False when browser telemetry is off.
+     *
+     * @param array<string, mixed> $cookies
+     * @param array<string, string|false|null>|null $environment Read instead of the process environment (for tests).
+     */
+    public static function isFromOwnPage(mixed $secFetchSite, array $cookies, ?array $environment = null): bool
+    {
+        $read = self::reader($environment);
+        if (!in_array(strtolower((string) $read('INDEXER_OTEL_BROWSER')), ['1', 'true', 'yes', 'on'], true)) {
+            return false;
+        }
+        $cookie = $read('INDEXER_OTEL_BROWSER_SESSION_COOKIE') ?? (session_name() ?: 'PHPSESSID');
+        return BrowserTelemetry::trustsRequest(
+            $secFetchSite,
+            preg_match(self::COOKIE, $cookie) === 1 && isset($cookies[$cookie]) && $cookies[$cookie] !== '',
+            self::devTrust($read),
+        );
+    }
+
+    /**
+     * Whether `INDEXER_OTEL_BROWSER_DEV_TRUST` is on in a development environment, for adapters that apply the
+     * relay's trust rule with their own cookie handling (the Laravel adapter).
+     *
+     * @param array<string, string|false|null>|null $environment Read instead of the process environment (for tests).
+     */
+    public static function devTrustEnabled(?array $environment = null): bool
+    {
+        return self::devTrust(self::reader($environment));
+    }
+
+    private const DEV_ENVIRONMENTS = ['local', 'dev', 'development', 'test', 'testing'];
+    private static bool $warned = false;
+
+    /**
+     * `INDEXER_OTEL_BROWSER_DEV_TRUST` lets same-origin views without the session cookie through, for a local dev
+     * server whose proxy does not carry it. It applies only when the environment (`APP_ENV`, `APP_ENVIRONMENT`
+     * or `SYMFONY_ENV`) is named as a development one; in any other case, production included, it is ignored and
+     * one warning is logged.
+     *
+     * @param callable(string): ?string $read
+     */
+    private static function devTrust(callable $read): bool
+    {
+        if (!in_array(strtolower((string) $read('INDEXER_OTEL_BROWSER_DEV_TRUST')), ['1', 'true', 'yes', 'on'], true)) {
+            return false;
+        }
+        $environment = strtolower((string) ($read('APP_ENV') ?? $read('APP_ENVIRONMENT') ?? $read('SYMFONY_ENV')));
+        if (in_array($environment, self::DEV_ENVIRONMENTS, true)) {
+            return true;
+        }
+        if (!self::$warned) {
+            self::$warned = true;
+            error_log('developer-assistant-otel: INDEXER_OTEL_BROWSER_DEV_TRUST is ignored outside a development environment.');
+        }
+        return false;
     }
 
     /**
@@ -102,6 +174,7 @@ final class BrowserEndpoint
             $fromOwnPage = BrowserTelemetry::trustsRequest(
                 is_array($headers['sec-fetch-site'] ?? null) ? ($headers['sec-fetch-site'][0] ?? null) : ($headers['sec-fetch-site'] ?? null),
                 isset($cookies[$this->sessionCookie]) && $cookies[$this->sessionCookie] !== '',
+                $this->devTrust,
             );
             if ($fromOwnPage) {
                 $resource = (new ResourceDetector($this->projectRoot))->detect($environment ?? []);
