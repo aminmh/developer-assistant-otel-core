@@ -148,6 +148,7 @@ if (Indexr\Otel\Core\BrowserEndpoint::fromEnvironment()?->serve()) {
 `serve()` answers `GET /{path}/script` and `POST /{path}` and returns `true`; for every other request it returns `false` and reads nothing. To answer from a controller instead, call `handle($method, $uri, $headers, $cookies, $body)`: it returns `{status, headers, body}`, or `null` for a request that is not a browser telemetry request.
 
 - **Session cookie.** The relay accepts a batch only when the request carries the application's session cookie. It defaults to PHP's `session_name()` (`PHPSESSID`); set `INDEXER_OTEL_BROWSER_SESSION_COOKIE` when the application names its cookie differently (Symfony's `framework.session.name`, for example).
+- **Local development.** Behind a dev server whose proxy does not carry the cookie, set `INDEXER_OTEL_BROWSER_DEV_TRUST=true` in your local environment file (never in an example file or in production). The relay then accepts views the browser marks same-origin without the session cookie. It applies only when `APP_ENV` (or `APP_ENVIRONMENT`, `SYMFONY_ENV`) is `local`, `dev`, `development`, `test` or `testing`; otherwise it is ignored and one warning is logged.
 - **Rate limit.** `BrowserEndpoint` does not rate-limit. Limit `POST /{path}` in the web server or proxy, as the Laravel adapter does with 120 requests a minute.
 - **The resource** (project, revision) comes from `OTEL_RESOURCE_ATTRIBUTES` or `INDEXER_PROJECT_ID` and the revision variables, as for server spans. Set `INDEXER_OTEL_PROJECT_ROOT` to read the Git revision from another folder.
 

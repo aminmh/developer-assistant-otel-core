@@ -37,10 +37,13 @@ final class BrowserTelemetry
      * same-origin (a header scripts cannot set) and it carries the application's session cookie.
      *
      * Only such requests may post browser spans or name the screen view they belong to.
+     *
+     * With $devTrust (a local development setting, see BrowserEndpoint) the cookie is not required; the request must
+     * still be marked same-origin by the browser.
      */
-    public static function trustsRequest(mixed $secFetchSite, bool $hasSessionCookie): bool
+    public static function trustsRequest(mixed $secFetchSite, bool $hasSessionCookie, bool $devTrust = false): bool
     {
-        return $hasSessionCookie && $secFetchSite === 'same-origin';
+        return ($hasSessionCookie || $devTrust) && $secFetchSite === 'same-origin';
     }
 
     /**
