@@ -13,7 +13,8 @@ use Throwable;
  * This class validates every field against a fixed shape, stamps the application's resource (project,
  * revision), and forwards the spans as OTLP/JSON. The browser never learns the Collector's address,
  * and nothing it sends is copied through unchecked: a span carries a route template, timings, Web
- * Vitals, and an error class name, and no free text.
+ * Vitals, and an error class name, and no free text. Profiling evidence adds only integers, a few fixed
+ * words (device class, connection type, interaction type), and measure names that match a fixed pattern.
  *
  * The spans keep the trace and span IDs the browser generated, because the same IDs travelled in the
  * `traceparent` header of the page's requests and are recorded on each request span
@@ -28,7 +29,26 @@ final class BrowserTelemetry
     private const MAX_DURATION_MS = 1_800_000;
     private const MAX_PAST_MS = 3_600_000;
     private const MAX_FUTURE_MS = 300_000;
-    private const SPAN_NAMES = ['page' => 'browser.page', 'interaction' => 'browser.interaction', 'error' => 'browser.error'];
+    private const SPAN_NAMES = ['page' => 'browser.page', 'interaction' => 'browser.interaction', 'error' => 'browser.error',
+        'measure' => 'browser.measure'];
+    private const MAX_COUNT = 10_000;
+    private const DEVICES = ['mobile', 'desktop'];
+    private const CONNECTIONS = ['slow-2g', '2g', '3g', '4g'];
+    private const INTERACTION_TYPES = ['pointer', 'keyboard'];
+    public const MEASURE_NAME = '/^[A-Za-z0-9_.:\-]{1,64}$/';
+    /** Snippet field => span attribute, for the integer fields each span type may carry. */
+    private const INTEGER_FIELDS = [
+        'page' => ['lcp_ms' => 'browser.vital.lcp_ms', 'inp_ms' => 'browser.vital.inp_ms', 'fcp_ms' => 'browser.vital.fcp_ms',
+            'ttfb_ms' => 'browser.vital.ttfb_ms', 'third_party_resource_ms' => 'browser.resources.third_party_ms',
+            'first_party_script_ms' => 'browser.script.first_party_ms', 'third_party_script_ms' => 'browser.script.third_party_ms'],
+        'interaction' => ['input_delay_ms' => 'browser.interaction.input_delay_ms', 'processing_ms' => 'browser.interaction.processing_ms',
+            'presentation_ms' => 'browser.interaction.presentation_ms'],
+    ];
+    /** Snippet field => [span attribute, allowed values], for the fixed-word fields. */
+    private const WORD_FIELDS = [
+        'page' => ['device' => ['browser.device.class', self::DEVICES], 'connection' => ['browser.connection.type', self::CONNECTIONS]],
+        'interaction' => ['interaction_type' => ['browser.interaction.type', self::INTERACTION_TYPES]],
+    ];
     private const SPAN_KIND_CLIENT = 3;
     private const STATUS_ERROR = 2;
 
@@ -128,16 +148,34 @@ final class BrowserTelemetry
             }
             $span['parent_span_id'] = $parent;
         }
-        if ($type === 'page') {
-            foreach (['lcp_ms', 'inp_ms', 'fcp_ms', 'ttfb_ms'] as $key) {
-                if (is_int($raw[$key] ?? null) && $raw[$key] >= 0 && $raw[$key] <= 600_000) {
-                    $span[$key] = $raw[$key];
-                }
+        foreach (array_keys(self::INTEGER_FIELDS[$type] ?? []) as $key) {
+            $limit = in_array($key, ['lcp_ms', 'inp_ms', 'fcp_ms', 'ttfb_ms'], true) ? 600_000 : self::MAX_DURATION_MS;
+            if (is_int($raw[$key] ?? null) && $raw[$key] >= 0 && $raw[$key] <= $limit) {
+                $span[$key] = $raw[$key];
             }
+        }
+        foreach (self::WORD_FIELDS[$type] ?? [] as $key => [, $allowed]) {
+            if (in_array($raw[$key] ?? null, $allowed, true)) {
+                $span[$key] = $raw[$key];
+            }
+        }
+        if ($type === 'page') {
             $cls = $raw['cls'] ?? null;
             if ((is_int($cls) || is_float($cls)) && $cls >= 0 && $cls <= 100) {
                 $span['cls'] = round((float) $cls, 3);
             }
+            $count = $raw['third_party_resources'] ?? null;
+            if (is_int($count) && $count >= 0 && $count <= self::MAX_COUNT) {
+                $span['third_party_resources'] = $count;
+            }
+        }
+        if ($type === 'measure') {
+            // A measure is named by the developer under the snippet's prefix; anything else is dropped whole.
+            $name = $raw['measure_name'] ?? null;
+            if (!is_string($name) || preg_match(self::MEASURE_NAME, $name) !== 1) {
+                return null;
+            }
+            $span['measure_name'] = $name;
         }
         if ($type === 'error') {
             $errorType = $raw['error_type'] ?? null;
@@ -159,8 +197,13 @@ final class BrowserTelemetry
         $spans = [];
         foreach ($batch['spans'] as $span) {
             $attributes = [self::attribute('browser.route', (string) $span['route'])];
-            foreach (['lcp_ms' => 'browser.vital.lcp_ms', 'inp_ms' => 'browser.vital.inp_ms', 'cls' => 'browser.vital.cls',
-                'fcp_ms' => 'browser.vital.fcp_ms', 'ttfb_ms' => 'browser.vital.ttfb_ms'] as $key => $name) {
+            $type = (string) $span['type'];
+            $names = (self::INTEGER_FIELDS[$type] ?? []) + ['cls' => 'browser.vital.cls',
+                'third_party_resources' => 'browser.resources.third_party_count', 'measure_name' => 'browser.measure.name'];
+            foreach (self::WORD_FIELDS[$type] ?? [] as $key => [$name]) {
+                $names[$key] = $name;
+            }
+            foreach ($names as $key => $name) {
                 if (isset($span[$key])) {
                     $attributes[] = self::attribute($name, $span[$key]);
                 }
