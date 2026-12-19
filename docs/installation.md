@@ -133,6 +133,24 @@ Browser telemetry reports each screen view of the application: a route name, Web
    Screens that are never named are reported as `(unknown)`. With React Router, call it from a component under the router with the matched route's `path`; with Angular, call it on `NavigationEnd` with the route config's `path` joined from the root.
 4. `INDEXER_OTEL_BROWSER_SAMPLE_RATE` sets the share of page loads that report (default `0.1`). If the front end is indexed as its own project, set `INDEXER_OTEL_BROWSER_PROJECT_ID` and `INDEXER_OTEL_BROWSER_REVISION_ID` to name it.
 
+#### Profiling evidence
+
+Each sampled screen view also reports, without extra setup:
+
+- for a slow interaction (200 ms or more), whether it was a pointer or keyboard input and how its time splits into input delay, processing, and presentation delay. Events of one tap or key press are one interaction;
+- the number of resources loaded from other origins and their summed load time; in Chromium, how much long-animation-frame script time came from the page's own scripts and how much from third-party scripts;
+- a device class (`mobile` or `desktop`) and, in Chromium, the effective connection type.
+
+To time your own code, add User Timing measures whose names start with `app:`. They appear under the screen view in Developer Assistant and can be compared between front-end revisions:
+
+```js
+performance.mark('grid:start');
+renderGrid(rows);
+performance.measure('app:grid.render', 'grid:start');
+```
+
+Up to 15 measures are kept per screen view. Use another prefix with `window.__INDEXR_BROWSER__ = { measurePrefix: 'perf.' }` set before the snippet loads, or `measurePrefix: ''` to send none. Measure names are sent as written, so never put user data in them; names that do not match `^[A-Za-z0-9_.:-]{1,64}$` are dropped. The snippet takes no sampling profile (flame graph) of the page.
+
 #### Without Laravel
 
 Any PHP application serves the snippet and the relay with `Indexr\Otel\Core\BrowserEndpoint`, from `aminmh/developer-assistant-otel-core` alone. It reads the same `INDEXER_OTEL_BROWSER*` variables. Call it at the top of the front controller (`public/index.php`), before the framework boots:

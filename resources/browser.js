@@ -6,12 +6,25 @@
  * interactions and JavaScript errors, and a `traceparent` header on same-origin requests so the
  * back end's request spans join the same trace.
  *
- * Privacy: sends a route template, timings, and error class names. It never reads or sends a URL,
- * query string, element text, selector, error message, or user agent. Batches go to a path on the
- * page's own origin; the application's back end relays them.
+ * Profiling evidence (works in Chrome and Firefox unless noted):
+ * - a slow interaction says whether it was a pointer or keyboard input and splits its time into input
+ *   delay, processing, and presentation delay (Event Timing); one span per interaction, not per event;
+ * - User Timing measures whose names start with `measurePrefix` (default `app:`) become `measure` spans,
+ *   so a developer can time their own code: `performance.measure('app:grid.render', 'grid:start')`;
+ * - the page span counts third-party resources and their summed load time (Resource Timing), and, in
+ *   Chromium only, splits long-animation-frame script time into first- and third-party (LoAF);
+ * - the page span carries a coarse device class (`mobile` for touch-first devices, else `desktop`) and,
+ *   in Chromium only, the effective connection type.
+ *
+ * Privacy: sends a route template, timings, counts, a few fixed words (device class, connection type,
+ * interaction type), measure names under the configured prefix, and error class names. It never reads
+ * or sends a URL, host name, query string, element text, selector, error message, or user agent: a
+ * resource or script URL is only compared with the page's origin and then discarded. Batches go to a
+ * path on the page's own origin; the application's back end relays them.
  *
  * Configure before this script runs:
- *   window.__INDEXR_BROWSER__ = { endpoint: '/_indexer/browser', sampleRate: 0.1 };
+ *   window.__INDEXR_BROWSER__ = { endpoint: '/_indexer/browser', sampleRate: 0.1, measurePrefix: 'app:' };
+ * (`measurePrefix: ''` turns measures off.)
  * Tell it which screen is showing (a route template, never a concrete path):
  *   window.indexrBrowser.setRoute('/orders/:id');
  * Inertia applications need no call: the page component name is used.
@@ -27,12 +40,17 @@
   'use strict';
 
   var MAX_CHILD_SPANS = 10;          // slow interactions and errors kept per screen view
+  var MAX_MEASURES = 15;             // measure spans kept per screen view (page + 10 + 15 fits one batch)
   var MAX_BATCH = 30;
   var SLOW_INTERACTION_MS = 200;
   var MAX_VIEW_MS = 30 * 60 * 1000;  // a tab left open is not a 9-hour page load
   var ROUTE = /^[A-Za-z0-9_\-./:{}*\[\]@ ]{1,200}$/;
   var ERROR_TYPE = /^[A-Za-z_$][A-Za-z0-9_$]{0,79}$/;
   var IDENTIFIER = /^[A-Za-z0-9_.\-]{1,128}$/;
+  var MEASURE_NAME = /^[A-Za-z0-9_.:\-]{1,64}$/;
+  var CONNECTIONS = { 'slow-2g': 1, '2g': 1, '3g': 1, '4g': 1 };
+  var POINTER_EVENTS = { pointerdown: 1, pointerup: 1, click: 1, mousedown: 1, mouseup: 1, touchstart: 1, touchend: 1, dblclick: 1, contextmenu: 1 };
+  var KEY_EVENTS = { keydown: 1, keyup: 1, keypress: 1 };
 
   function hex(env, bytes) {
     var buffer = new Uint8Array(bytes);
@@ -48,6 +66,9 @@
       sampleRate: typeof options.sampleRate === 'number' ? Math.min(1, Math.max(0, options.sampleRate)) : 0.1,
       frontend: options.frontend && IDENTIFIER.test(options.frontend.projectId || '')
         ? { project_id: options.frontend.projectId, revision_id: String(options.frontend.revisionId || '') } : null,
+      // Only measures named with this prefix are sent: the developer opts each one in by its name.
+      measurePrefix: options.measurePrefix === undefined ? 'app:'
+        : typeof options.measurePrefix === 'string' && MEASURE_NAME.test(options.measurePrefix) ? options.measurePrefix : '',
     };
     var noop = { setRoute: function () {}, flush: function () {}, traceparent: function () { return null; }, sampled: false };
     var performance = env.performance;
@@ -61,10 +82,29 @@
     var view = null;
     var activation = 0;           // navigation activationStart: non-zero for a prerendered page
     var responseStart = null;     // navigation responseStart, for TTFB
+    var supported = (env.PerformanceObserver && env.PerformanceObserver.supportedEntryTypes) || [];
+    var device = deviceClass();
 
     function startView(route, startMs, initial) {
       view = { trace: hex(env, 16), span: hex(env, 8), route: route, start: startMs, initial: initial,
-               lcp: null, fcp: null, cls: 0, inp: 0, children: 0, sent: false };
+               lcp: null, fcp: null, cls: 0, inp: 0, children: 0, measures: 0, interactions: {}, sent: false,
+               thirdPartyResources: 0, thirdPartyResourceMs: 0, firstPartyScriptMs: 0, thirdPartyScriptMs: 0 };
+    }
+
+    // Touch-first devices count as mobile. A fixed word, never the user agent string.
+    function deviceClass() {
+      try {
+        var hints = env.navigator.userAgentData;
+        if (hints && typeof hints.mobile === 'boolean') return hints.mobile ? 'mobile' : 'desktop';
+        if (env.matchMedia) return env.matchMedia('(pointer: coarse)').matches ? 'mobile' : 'desktop';
+      } catch (error) { /* no hint */ }
+      return null;
+    }
+
+    // Whether a resource or script URL is on another origin. The URL itself is never kept.
+    function thirdParty(url) {
+      if (typeof url !== 'string' || url === '') return null;
+      try { return new env.URL(url, env.location.href).origin !== origin; } catch (error) { return null; }
     }
 
     function endView() {
@@ -79,16 +119,44 @@
       if (view.initial && responseStart !== null) span.ttfb_ms = Math.max(0, Math.round(responseStart - activation));
       if (view.inp > 0) span.inp_ms = Math.round(view.inp);
       span.cls = Math.round(view.cls * 1000) / 1000;
+      if (device) span.device = device;
+      var connection = env.navigator.connection && env.navigator.connection.effectiveType;
+      if (CONNECTIONS[connection] === 1) span.connection = connection;
+      // Sent only where the browser reports the entry type, so a missing value means "not measured", not zero.
+      if (supported.indexOf('resource') >= 0) {
+        span.third_party_resources = view.thirdPartyResources;
+        span.third_party_resource_ms = Math.round(view.thirdPartyResourceMs);
+      }
+      if (supported.indexOf('long-animation-frame') >= 0) {
+        span.first_party_script_ms = Math.round(view.firstPartyScriptMs);
+        span.third_party_script_ms = Math.round(view.thirdPartyScriptMs);
+      }
       queue.push(span);
     }
 
     function child(type, startMs, durationMs, extra) {
-      if (!view || view.sent || view.children >= MAX_CHILD_SPANS) return;
-      view.children++;
+      if (!view || view.sent) return null;
+      if (type === 'measure' ? view.measures >= MAX_MEASURES : view.children >= MAX_CHILD_SPANS) return null;
+      if (type === 'measure') view.measures++; else view.children++;
       var span = { type: type, trace_id: view.trace, span_id: hex(env, 8), parent_span_id: view.span, route: view.route,
                    start_ms: Math.round(startMs), duration_ms: Math.max(0, Math.round(durationMs)) };
       for (var key in extra) span[key] = extra[key];
       queue.push(span);
+      return span;
+    }
+
+    // The parts of an interaction's time, from Event Timing: waiting for the main thread, running the
+    // handlers, and waiting for the next paint.
+    function interaction(entry) {
+      var extra = {};
+      if (POINTER_EVENTS[entry.name] === 1) extra.interaction_type = 'pointer';
+      else if (KEY_EVENTS[entry.name] === 1) extra.interaction_type = 'keyboard';
+      if (typeof entry.processingStart === 'number' && typeof entry.processingEnd === 'number' && entry.processingStart > 0) {
+        extra.input_delay_ms = Math.max(0, Math.round(entry.processingStart - entry.startTime));
+        extra.processing_ms = Math.max(0, Math.round(entry.processingEnd - entry.processingStart));
+        extra.presentation_ms = Math.max(0, Math.round(entry.startTime + entry.duration - entry.processingEnd));
+      }
+      return extra;
     }
 
     function flush() {
@@ -109,6 +177,8 @@
       if (view && !view.sent && view.route === route) return;
       if (view && !view.sent && view.route === '(unknown)' && view.initial && view.children === 0) {
         view.route = route;           // the first screen learned its name after load: same view
+        // Measures do not block the rename; give the ones already queued the new name too.
+        queue.forEach(function (span) { if (span.trace_id === view.trace) span.route = route; });
         return;
       }
       endView();
@@ -148,8 +218,45 @@
       observe('event', function (entry) {
         if (!view || view.sent || !entry.interactionId) return;
         if (entry.duration > view.inp) view.inp = entry.duration;
-        if (entry.duration >= SLOW_INTERACTION_MS) child('interaction', performance.timeOrigin + entry.startTime, entry.duration, {});
+        if (entry.duration < SLOW_INTERACTION_MS) return;
+        // pointerdown, pointerup, and click of one tap share an interactionId: keep one span, the longest event.
+        var known = view.interactions[entry.interactionId];
+        if (known) {
+          if (entry.duration > known.duration_ms) {
+            var longer = interaction(entry);
+            known.start_ms = Math.round(performance.timeOrigin + entry.startTime);
+            known.duration_ms = Math.round(entry.duration);
+            ['interaction_type', 'input_delay_ms', 'processing_ms', 'presentation_ms'].forEach(function (key) {
+              if (key in longer) known[key] = longer[key]; else delete known[key];
+            });
+          }
+          return;
+        }
+        var span = child('interaction', performance.timeOrigin + entry.startTime, entry.duration, interaction(entry));
+        if (span) view.interactions[entry.interactionId] = span;
       }, { durationThreshold: 40 });
+      if (config.measurePrefix) {
+        observe('measure', function (entry) {
+          if (!view || view.sent || typeof entry.name !== 'string' || entry.name.indexOf(config.measurePrefix) !== 0
+              || !MEASURE_NAME.test(entry.name)) return;
+          var start = performance.timeOrigin + entry.startTime;
+          if (start < view.start) return;  // belongs to an earlier screen view
+          child('measure', start, entry.duration, { measure_name: entry.name });
+        });
+      }
+      observe('resource', function (entry) {
+        if (!view || view.sent || performance.timeOrigin + entry.startTime < view.start || thirdParty(entry.name) !== true) return;
+        view.thirdPartyResources++;
+        view.thirdPartyResourceMs += Math.max(0, entry.duration || 0);
+      });
+      observe('long-animation-frame', function (entry) {
+        if (!view || view.sent || performance.timeOrigin + entry.startTime < view.start) return;
+        (entry.scripts || []).forEach(function (script) {
+          var other = thirdParty(script.sourceURL);
+          if (other === true) view.thirdPartyScriptMs += Math.max(0, script.duration || 0);
+          else if (other === false) view.firstPartyScriptMs += Math.max(0, script.duration || 0);
+        });
+      });
     }
 
     // JavaScript errors: the class name only, never the message.
