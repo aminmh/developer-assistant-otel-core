@@ -87,7 +87,7 @@
 
     function startView(route, startMs, initial) {
       view = { trace: hex(env, 16), span: hex(env, 8), route: route, start: startMs, initial: initial,
-               lcp: null, fcp: null, cls: 0, inp: 0, children: 0, measures: 0, interactions: {}, sent: false,
+               lcp: null, fcp: null, cls: 0, inp: 0, children: 0, measures: 0, interactions: {}, events: {}, sent: false,
                thirdPartyResources: 0, thirdPartyResourceMs: 0, firstPartyScriptMs: 0, thirdPartyScriptMs: 0 };
     }
 
@@ -146,15 +146,18 @@
     }
 
     // The parts of an interaction's time, from Event Timing: waiting for the main thread, running the
-    // handlers, and waiting for the next paint.
-    function interaction(entry) {
+    // handlers, and waiting for the next paint. pointerdown, pointerup and click of one tap share an
+    // interactionId and usually end at the same paint, so their durations tie; the handlers that did the
+    // work may belong to any of them. The phases therefore span all events of the interaction: from the
+    // earliest start to the first handler, from the first handler to the last one's end, and from there
+    // to the paint (the same split as the web-vitals library's INP attribution).
+    function interaction(group) {
       var extra = {};
-      if (POINTER_EVENTS[entry.name] === 1) extra.interaction_type = 'pointer';
-      else if (KEY_EVENTS[entry.name] === 1) extra.interaction_type = 'keyboard';
-      if (typeof entry.processingStart === 'number' && typeof entry.processingEnd === 'number' && entry.processingStart > 0) {
-        extra.input_delay_ms = Math.max(0, Math.round(entry.processingStart - entry.startTime));
-        extra.processing_ms = Math.max(0, Math.round(entry.processingEnd - entry.processingStart));
-        extra.presentation_ms = Math.max(0, Math.round(entry.startTime + entry.duration - entry.processingEnd));
+      if (group.type) extra.interaction_type = group.type;
+      if (group.processingStart < Infinity && group.processingEnd > 0) {
+        extra.input_delay_ms = Math.max(0, Math.round(group.processingStart - group.start));
+        extra.processing_ms = Math.max(0, Math.round(group.processingEnd - group.processingStart));
+        extra.presentation_ms = Math.max(0, Math.round(group.start + group.duration - group.processingEnd));
       }
       return extra;
     }
@@ -218,21 +221,29 @@
       observe('event', function (entry) {
         if (!view || view.sent || !entry.interactionId) return;
         if (entry.duration > view.inp) view.inp = entry.duration;
-        if (entry.duration < SLOW_INTERACTION_MS) return;
-        // pointerdown, pointerup, and click of one tap share an interactionId: keep one span, the longest event.
+        // pointerdown, pointerup, and click of one tap share an interactionId: one span, the longest event's
+        // duration, and phases taken across all of the interaction's events.
+        var group = view.events[entry.interactionId];
+        if (!group) group = view.events[entry.interactionId] = { start: Infinity, duration: 0, processingStart: Infinity, processingEnd: 0, type: null };
+        group.start = Math.min(group.start, entry.startTime);
+        group.duration = Math.max(group.duration, entry.duration);
+        if (typeof entry.processingStart === 'number' && typeof entry.processingEnd === 'number' && entry.processingStart > 0) {
+          group.processingStart = Math.min(group.processingStart, entry.processingStart);
+          group.processingEnd = Math.max(group.processingEnd, entry.processingEnd);
+        }
+        if (!group.type) group.type = POINTER_EVENTS[entry.name] === 1 ? 'pointer' : KEY_EVENTS[entry.name] === 1 ? 'keyboard' : null;
+        if (group.duration < SLOW_INTERACTION_MS) return;
+        var phases = interaction(group);
         var known = view.interactions[entry.interactionId];
         if (known) {
-          if (entry.duration > known.duration_ms) {
-            var longer = interaction(entry);
-            known.start_ms = Math.round(performance.timeOrigin + entry.startTime);
-            known.duration_ms = Math.round(entry.duration);
-            ['interaction_type', 'input_delay_ms', 'processing_ms', 'presentation_ms'].forEach(function (key) {
-              if (key in longer) known[key] = longer[key]; else delete known[key];
-            });
-          }
+          known.start_ms = Math.round(performance.timeOrigin + group.start);
+          known.duration_ms = Math.round(group.duration);
+          ['interaction_type', 'input_delay_ms', 'processing_ms', 'presentation_ms'].forEach(function (key) {
+            if (key in phases) known[key] = phases[key]; else delete known[key];
+          });
           return;
         }
-        var span = child('interaction', performance.timeOrigin + entry.startTime, entry.duration, interaction(entry));
+        var span = child('interaction', performance.timeOrigin + group.start, group.duration, phases);
         if (span) view.interactions[entry.interactionId] = span;
       }, { durationThreshold: 40 });
       if (config.measurePrefix) {

@@ -41,7 +41,8 @@ test('a slow tap becomes one interaction span with its phases', async () => {
   const browser = fakeBrowser();
   const api = install(browser.env, { sampleRate: 1 });
   api.setRoute('/orders/:id');
-  // pointerdown, pointerup, and click of one tap share an interactionId; click is the longest.
+  // pointerdown, pointerup, and click of one tap share an interactionId; click is the longest. The phases
+  // span all three events: start 200, first handler 230, last handler end 480, paint at 200 + 320.
   browser.emit('event',
     { name: 'pointerdown', interactionId: 7, startTime: 200, duration: 240, processingStart: 230, processingEnd: 300 },
     { name: 'click', interactionId: 7, startTime: 210, duration: 320, processingStart: 250, processingEnd: 480 },
@@ -54,9 +55,27 @@ test('a slow tap becomes one interaction span with its phases', async () => {
   assert.equal(interactions.length, 2);
   assert.deepEqual(
     (({ duration_ms, interaction_type, input_delay_ms, processing_ms, presentation_ms }) => ({ duration_ms, interaction_type, input_delay_ms, processing_ms, presentation_ms }))(interactions[0]),
-    { duration_ms: 320, interaction_type: 'pointer', input_delay_ms: 40, processing_ms: 230, presentation_ms: 50 });
+    { duration_ms: 320, interaction_type: 'pointer', input_delay_ms: 30, processing_ms: 250, presentation_ms: 40 });
   assert.equal(interactions[1].interaction_type, 'keyboard');
   assert.equal(spans.find((span) => span.type === 'page').inp_ms, 320);
+});
+
+test('a slow click handler is processing time even when pointerdown reports the same duration', async () => {
+  // Seen in Chromium: the three events of a tap end at the same paint, so their durations tie and
+  // pointerdown, which arrives first and ran no handler, used to supply the phases (processing 0 ms).
+  const browser = fakeBrowser();
+  const api = install(browser.env, { sampleRate: 1 });
+  api.setRoute('/orders/:id');
+  browser.emit('event',
+    { name: 'pointerdown', interactionId: 9, startTime: 100, duration: 376, processingStart: 102, processingEnd: 102 },
+    { name: 'pointerup', interactionId: 9, startTime: 110, duration: 368, processingStart: 112, processingEnd: 112 },
+    { name: 'click', interactionId: 9, startTime: 111, duration: 368, processingStart: 113, processingEnd: 463 });
+  browser.advance(2000);
+  browser.hide();
+  const [span] = (await browser.sent()).filter((item) => item.type === 'interaction');
+  assert.deepEqual(
+    (({ duration_ms, input_delay_ms, processing_ms, presentation_ms }) => ({ duration_ms, input_delay_ms, processing_ms, presentation_ms }))(span),
+    { duration_ms: 376, input_delay_ms: 2, processing_ms: 361, presentation_ms: 13 });
 });
 
 test('only measures under the prefix are sent, capped per view', async () => {
