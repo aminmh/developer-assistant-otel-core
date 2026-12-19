@@ -43,7 +43,7 @@
   var MAX_MEASURES = 15;             // measure spans kept per screen view (page + 10 + 15 fits one batch)
   var MAX_BATCH = 30;
   var SLOW_INTERACTION_MS = 200;
-  var MAX_VIEW_MS = 30 * 60 * 1000;  // a tab left open is not a 9-hour page load
+  var MAX_VIEW_MS = 30 * 60 * 1000;  // a screen view's longest life; the relay accepts spans up to an hour old
   var ROUTE = /^[A-Za-z0-9_\-./:{}*\[\]@ ]{1,200}$/;
   var ERROR_TYPE = /^[A-Za-z_$][A-Za-z0-9_$]{0,79}$/;
   var IDENTIFIER = /^[A-Za-z0-9_.\-]{1,128}$/;
@@ -80,6 +80,7 @@
     var now = function () { return Math.round(performance.timeOrigin + performance.now()); };
     var queue = [];
     var view = null;
+    var rollTimer = null;
     var activation = 0;           // navigation activationStart: non-zero for a prerendered page
     var responseStart = null;     // navigation responseStart, for TTFB
     var supported = (env.PerformanceObserver && env.PerformanceObserver.supportedEntryTypes) || [];
@@ -89,6 +90,25 @@
       view = { trace: hex(env, 16), span: hex(env, 8), route: route, start: startMs, initial: initial,
                lcp: null, fcp: null, cls: 0, inp: 0, children: 0, measures: 0, interactions: {}, events: {}, sent: false,
                thirdPartyResources: 0, thirdPartyResourceMs: 0, firstPartyScriptMs: 0, thirdPartyScriptMs: 0 };
+      if (typeof env.setTimeout !== 'function') return;
+      if (rollTimer !== null && typeof env.clearTimeout === 'function') env.clearTimeout(rollTimer);
+      var current = view;
+      rollTimer = env.setTimeout(function () { if (view === current) expire(); }, Math.max(0, startMs + MAX_VIEW_MS - now()));
+    }
+
+    // A screen left open ends after MAX_VIEW_MS, so its page span is sent while it is still recent enough for
+    // the relay to accept. The same screen continues as a new view at the next tap, measure, or error; an idle
+    // tab sends nothing more. expire() runs from the timer and before anything is recorded, in case the timer
+    // was late (a sleeping laptop); resume() also starts that new view.
+    function expire() {
+      if (!view || view.sent || now() - view.start < MAX_VIEW_MS) return;
+      endView();
+      flush();
+      view.expired = true;
+    }
+    function resume() {
+      expire();
+      if (view && view.sent && view.expired) startView(view.route, now(), false);
     }
 
     // Touch-first devices count as mobile. A fixed word, never the user agent string.
@@ -135,6 +155,7 @@
     }
 
     function child(type, startMs, durationMs, extra) {
+      resume();
       if (!view || view.sent) return null;
       if (type === 'measure' ? view.measures >= MAX_MEASURES : view.children >= MAX_CHILD_SPANS) return null;
       if (type === 'measure') view.measures++; else view.children++;
@@ -176,6 +197,7 @@
     }
 
     function setRoute(route) {
+      expire();
       route = typeof route === 'string' && ROUTE.test(route) ? route : '(unknown)';
       if (view && !view.sent && view.route === route) return;
       if (view && !view.sent && view.route === '(unknown)' && view.initial && view.children === 0) {
@@ -190,6 +212,7 @@
     }
 
     function traceparent() {
+      expire();
       return view && !view.sent ? '00-' + view.trace + '-' + view.span + '-01' : null;
     }
 
@@ -219,6 +242,7 @@
       });
       observe('layout-shift', function (entry) { if (view && !view.sent && !entry.hadRecentInput) view.cls += entry.value; });
       observe('event', function (entry) {
+        resume();
         if (!view || view.sent || !entry.interactionId) return;
         if (entry.duration > view.inp) view.inp = entry.duration;
         // pointerdown, pointerup, and click of one tap share an interactionId: one span, the longest event's
@@ -248,6 +272,7 @@
       }, { durationThreshold: 40 });
       if (config.measurePrefix) {
         observe('measure', function (entry) {
+          resume();
           if (!view || view.sent || typeof entry.name !== 'string' || entry.name.indexOf(config.measurePrefix) !== 0
               || !MEASURE_NAME.test(entry.name)) return;
           var start = performance.timeOrigin + entry.startTime;
@@ -256,11 +281,13 @@
         });
       }
       observe('resource', function (entry) {
+        expire();
         if (!view || view.sent || performance.timeOrigin + entry.startTime < view.start || thirdParty(entry.name) !== true) return;
         view.thirdPartyResources++;
         view.thirdPartyResourceMs += Math.max(0, entry.duration || 0);
       });
       observe('long-animation-frame', function (entry) {
+        expire();
         if (!view || view.sent || performance.timeOrigin + entry.startTime < view.start) return;
         (entry.scripts || []).forEach(function (script) {
           var other = thirdParty(script.sourceURL);

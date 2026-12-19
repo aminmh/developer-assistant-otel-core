@@ -141,6 +141,8 @@ Each sampled screen view also reports, without extra setup:
 - the number of resources loaded from other origins and their summed load time; in Chromium, how much long-animation-frame script time came from the page's own scripts and how much from third-party scripts;
 - a device class (`mobile` or `desktop`) and, in Chromium, the effective connection type.
 
+A screen view ends when the tab is hidden, when the route changes, or after 30 minutes. A screen left open longer is sent then, and the same screen continues as a new view at the next tap, measure, or error, so one long-open tab does not lose its page load timings.
+
 To time your own code, add User Timing measures whose names start with `app:`. They appear under the screen view in Developer Assistant and can be compared between front-end revisions:
 
 ```js

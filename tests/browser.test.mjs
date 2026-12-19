@@ -6,11 +6,13 @@ import { createRequire } from 'node:module';
 const { install } = createRequire(import.meta.url)('../resources/browser.js');
 const ORIGIN = 'https://shop.test';
 
-function fakeBrowser({ supported = ['event', 'measure', 'resource', 'long-animation-frame'], mobile = true, connection = '3g' } = {}) {
+function fakeBrowser({ supported = ['event', 'measure', 'resource', 'long-animation-frame'], mobile = true, connection = '3g', timers = false } = {}) {
   const observers = {};
+  const pending = [];
   const listeners = {};
   const beacons = [];
   let clock = 100;
+  let draws = 0;
   class PerformanceObserver {
     static supportedEntryTypes = supported;
     constructor(callback) { this.callback = callback; }
@@ -20,7 +22,7 @@ function fakeBrowser({ supported = ['event', 'measure', 'resource', 'long-animat
     }
   }
   const env = {
-    crypto: { getRandomValues: (buffer) => { for (let i = 0; i < buffer.length; i++) buffer[i] = (i * 37 + 11) % 256; return buffer; } },
+    crypto: { getRandomValues: (buffer) => { for (let i = 0; i < buffer.length; i++) buffer[i] = (i * 37 + 11 + draws * 101) % 256; draws++; return buffer; } },
     performance: { timeOrigin: 1_766_000_000_000, now: () => clock },
     navigator: { sendBeacon: (url, blob) => { beacons.push(blob); return true; }, userAgentData: { mobile }, connection: { effectiveType: connection } },
     location: { origin: ORIGIN, href: `${ORIGIN}/orders/1` },
@@ -28,10 +30,20 @@ function fakeBrowser({ supported = ['event', 'measure', 'resource', 'long-animat
     addEventListener: (type, handler) => { listeners[type] = handler; },
     document: { visibilityState: 'visible', addEventListener: (type, handler) => { listeners[type] = handler; } },
   };
+  if (timers) {
+    env.setTimeout = (fn, ms) => { const timer = { fn, at: clock + ms }; pending.push(timer); return timer; };
+    env.clearTimeout = (timer) => { const i = pending.indexOf(timer); if (i >= 0) pending.splice(i, 1); };
+  }
   return {
     env,
     emit: (type, ...entries) => observers[type]?.({ getEntries: () => entries }),
-    advance: (ms) => { clock += ms; },
+    advance: (ms) => {
+      clock += ms;
+      for (let due = pending.find((t) => t.at <= clock); due; due = pending.find((t) => t.at <= clock)) {
+        pending.splice(pending.indexOf(due), 1);
+        due.fn();
+      }
+    },
     hide: () => { env.document.visibilityState = 'hidden'; listeners.visibilitychange(); },
     sent: async () => (await Promise.all(beacons.map((blob) => blob.text()))).flatMap((text) => JSON.parse(text).spans),
   };
@@ -128,4 +140,34 @@ test('values a browser cannot measure are left out, not sent as zero', async () 
   assert.equal(page.third_party_resources, 0);
   assert.ok(!('first_party_script_ms' in page) && !('third_party_script_ms' in page) && !('connection' in page));
   assert.equal(page.device, 'desktop');
+});
+
+test('a screen left open is sent after 30 minutes and continues as a new view', async () => {
+  // The relay drops spans that started over an hour ago, so a page span must not wait for the tab to close.
+  const MINUTE = 60_000;
+  for (const timers of [true, false]) {  // false: the timer never ran (a sleeping laptop); the next event rolls over
+    const browser = fakeBrowser({ timers });
+    const api = install(browser.env, { sampleRate: 1 });
+    api.setRoute('/orders/:id');
+    browser.emit('event', { name: 'click', interactionId: 1, startTime: 200, duration: 300, processingStart: 210, processingEnd: 480 });
+    browser.advance(31 * MINUTE);
+    if (timers) assert.equal((await browser.sent()).filter((span) => span.type === 'page').length, 1, 'sent by the timer');
+    browser.advance(150 * MINUTE);
+    const later = 181 * MINUTE + 100;
+    browser.emit('event', { name: 'click', interactionId: 2, startTime: later, duration: 260, processingStart: later + 5, processingEnd: later + 240 });
+    browser.advance(1000);
+    browser.hide();
+    const spans = await browser.sent();
+    const pages = spans.filter((span) => span.type === 'page');
+    assert.equal(pages.length, 2, `two views (timers: ${timers})`);
+    assert.equal(pages[0].duration_ms, 30 * MINUTE);
+    assert.equal(pages[0].inp_ms, 300);
+    assert.equal(pages[1].route, '/orders/:id');
+    assert.ok(pages[1].start_ms > 1_766_000_000_000 + 30 * MINUTE, 'the new view starts when the old one ended');
+    assert.equal(pages[1].lcp_ms, undefined, 'only the first view describes the page load');
+    assert.equal(pages[1].inp_ms, 260);
+    const second = spans.find((span) => span.type === 'interaction' && span.duration_ms === 260);
+    assert.equal(second.parent_span_id, pages[1].span_id);
+    assert.notEqual(pages[1].trace_id, pages[0].trace_id);
+  }
 });
