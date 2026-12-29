@@ -17,11 +17,15 @@ use Throwable;
  *
  * Classes the framework names (route controllers, registered services) come first; every other
  * class Composer can autoload under the hook namespaces follows (actions, resources, models...), so
- * code that a controller calls is counted too. The list stops at MAX_METHODS.
+ * code that a controller calls is counted too. Among those, classes that mostly hold data (entities,
+ * models, DTOs, forms, requests, emails, fixtures, tests) come last, so they do not crowd out services and
+ * repositories. The list stops at MAX_METHODS.
  */
 final class MethodHookManifest
 {
-    public const MAX_METHODS = 500;
+    /** Registering a hook costs about 2 µs per request, so this is about 5 ms when the list is full. */
+    public const MAX_METHODS = 2500;
+    private const DATA_NAMESPACES = '/\\\\(Entity|Entities|Model|Models|Dto|DTO|Form|Request|Response|Emails|DataFixtures|Tests)\\\\/';
     private const MAX_DISCOVERED_FILES = 5000;
 
     /**
@@ -35,8 +39,9 @@ final class MethodHookManifest
         $limit = max(1, min(self::MAX_METHODS, $limit));
         $named = self::sortedUnique($classes);
         $discovered = self::sortedUnique($discovered ?? self::discover($namespaceGlobs));
+        $data = preg_grep(self::DATA_NAMESPACES, $discovered) ?: [];
         $methods = [];
-        foreach (array_values(array_unique([...$named, ...$discovered])) as $class) {
+        foreach (array_values(array_unique([...$named, ...array_diff($discovered, $data), ...$data])) as $class) {
             if (!self::matches($class, $namespaceGlobs)) {
                 continue;
             }
@@ -95,7 +100,8 @@ final class MethodHookManifest
             $entries[] = $class . '|' . ($stat === false ? '-' : $stat['size'] . '|' . $stat['mtime']);
         }
         sort($entries);
-        return sha1(implode("\n", $entries) . "\n" . implode(',', $namespaceGlobs));
+        // The limit is part of it, so a manifest written by a version with another limit is rebuilt.
+        return sha1(implode("\n", $entries) . "\n" . implode(',', $namespaceGlobs) . "\n" . self::MAX_METHODS);
     }
 
     /**
