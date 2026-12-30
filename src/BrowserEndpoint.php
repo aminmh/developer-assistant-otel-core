@@ -112,6 +112,23 @@ final class BrowserEndpoint
         return self::devTrust(self::reader($environment));
     }
 
+    /**
+     * Whether the environment (`APP_ENV`, `APP_ENVIRONMENT` or `SYMFONY_ENV`) is named as a development one.
+     *
+     * @param array<string, string|false|null>|null $environment Read instead of the process environment (for tests).
+     */
+    public static function isDevelopment(?array $environment = null): bool
+    {
+        return self::namesDevelopment(self::reader($environment));
+    }
+
+    /** @param callable(string): ?string $read */
+    private static function namesDevelopment(callable $read): bool
+    {
+        $environment = strtolower((string) ($read('APP_ENV') ?? $read('APP_ENVIRONMENT') ?? $read('SYMFONY_ENV')));
+        return in_array($environment, self::DEV_ENVIRONMENTS, true);
+    }
+
     private const DEV_ENVIRONMENTS = ['local', 'dev', 'development', 'test', 'testing'];
     private static bool $warned = false;
 
@@ -128,8 +145,7 @@ final class BrowserEndpoint
         if (!in_array(strtolower((string) $read('INDEXER_OTEL_BROWSER_DEV_TRUST')), ['1', 'true', 'yes', 'on'], true)) {
             return false;
         }
-        $environment = strtolower((string) ($read('APP_ENV') ?? $read('APP_ENVIRONMENT') ?? $read('SYMFONY_ENV')));
-        if (in_array($environment, self::DEV_ENVIRONMENTS, true)) {
+        if (self::namesDevelopment($read)) {
             return true;
         }
         if (!self::$warned) {
